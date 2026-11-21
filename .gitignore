@@ -52,3 +52,6 @@ code/*.txt
 ollama_cli
 AImaster
 rag/6502DevelopmentPackage.pdf
+
+# Local machine config with possible secrets — keep config-example.txt in git
+config.txt
