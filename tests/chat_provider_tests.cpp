@@ -1,5 +1,6 @@
 #include "chat_provider.hpp"
 #include "config_loader.h"
+#include <fstream>
 
 #include <cassert>
 #include <iostream>
