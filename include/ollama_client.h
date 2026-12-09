@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <vector>
 #include <json/json.h>
 
 struct AppConfig; // defined in config_loader.h
@@ -31,6 +32,18 @@ bool ReadAwait_TryHandleLine(const std::string& line, AppConfig& config);
 
 // Inject a transcribed microphone turn into the shared conversation.
 void submitMicTranscript(const std::string& transcript, AppConfig& config);
+
+// Inject a message received by the incoming API (src/incoming_api.cpp):
+// print it, speak it, and ask the model to propose a solution.
+// Chat-mode turn: uses the supplied per-conversation history (not the local session).
+bool submitChatTurn(const std::string& conv_id, const std::string& from, const std::string& text,
+                    AppConfig& config, std::vector<Json::Value>& history,
+                    bool speak, bool print, std::string* reply_out,
+                    const std::string& notice_voice = {});
+
+bool submitIncomingMessage(const std::string& from, const std::string& text,
+                           AppConfig& config, std::string* reply_out,
+                           const std::string& notice_voice = {});
 
 bool ButtonMonitor_IsActive();
 void ButtonMonitor_SetActive(bool enabled);

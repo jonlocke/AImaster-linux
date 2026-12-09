@@ -12,6 +12,8 @@ void route_output(const std::string& s, bool newline=false);
 void setSerialWrapColumns(int cols);
 CommandSource getCurrentCommandSource();
 void setSerialOutputOverride(bool enabled);
+void setQuietOutput(bool quiet);   // mute route_output on this thread
+bool isOutputQuiet();
 inline void route_newline() { route_output(std::string(), true); }
 
 #endif // COMMAND_EXEC_H

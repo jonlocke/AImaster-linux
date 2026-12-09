@@ -1,4 +1,5 @@
 #include "command_exec.h"
+#include "serial_sanitize.hpp"
 #include "serial_handler.h"
 
 #include <iostream>
@@ -20,6 +21,11 @@ struct ScopedSource {
 
 CommandSource getCurrentCommandSource() { return tls_source; }
 
+// Per-thread output mute (used by the incoming API chat mode with print=false).
+static thread_local bool tls_quiet = false;
+void setQuietOutput(bool quiet) { tls_quiet = quiet; }
+bool isOutputQuiet() { return tls_quiet; }
+
 static std::atomic<bool> g_serial_override{false};
 void setSerialOutputOverride(bool enabled) {
     g_serial_override.store(enabled, std::memory_order_relaxed);
@@ -34,31 +40,6 @@ void setSerialWrapColumns(int cols) {
     if (cols < 10) cols = 10;
     if (cols > 240) cols = 240;
     g_wrap_cols.store(cols, std::memory_order_relaxed);
-}
-
-static std::string sanitize_for_serial(const std::string& in) {
-    std::string out;
-    out.reserve(in.size());
-    for (size_t i = 0; i < in.size();) {
-        unsigned char c = (unsigned char)in[i];
-        if (c == 0x1B && i + 1 < in.size() && in[i+1] == '[') {
-            i += 2;
-            while (i < in.size()) {
-                unsigned char d = (unsigned char)in[i];
-                if ((d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z')) { i++; break; }
-                i++;
-            }
-            continue;
-        }
-        if (i + 2 < in.size() && c == 0xE2 && (unsigned char)in[i+1] == 0x80) {
-            unsigned char t = (unsigned char)in[i+2];
-            if (t == 0x98 || t == 0x99) { out.push_back('\''); i += 3; continue; }
-            if (t == 0x9C || t == 0x9D) { out.push_back('\"');  i += 3; continue; }
-        }
-        if (c < 0x80) { out.push_back((char)c); i++; }
-        else { out.push_back('?'); i++; }
-    }
-    return out;
 }
 
 static void place_word(const std::string& word, int wrap_cols, std::string& out) {
@@ -148,6 +129,7 @@ void setCurrentCommandSource(CommandSource s) {
 }
 
 void route_output(const std::string& s, bool newline) {
+    if (tls_quiet) return;
     const bool use_serial = (tls_source == CommandSource::SERIAL) ||
                             g_serial_override.load(std::memory_order_relaxed);
 

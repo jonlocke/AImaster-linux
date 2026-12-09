@@ -56,3 +56,9 @@ ollama_cli
 AImaster
 chat_provider_tests
 rag/6502DevelopmentPackage.pdf
+
+# Build output: wake-word self-test binary
+/wake_selftest
+
+# Editor/agent backup copies
+*.bak-*

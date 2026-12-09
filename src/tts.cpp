@@ -13,12 +13,104 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <thread>
 #include <sstream>
 #include <string>
 #include <set>
 #include <sys/wait.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <vector>
+#include <atomic>
+
+// Playback activity tracking (wake word mode mutes itself while Sam talks).
+static std::atomic<int> g_tts_playback_active{0};
+static std::atomic<long long> g_tts_last_playback_end_ms{0};
+
+static long long tts_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+struct TtsPlaybackGuard {
+    TtsPlaybackGuard() { g_tts_playback_active.fetch_add(1); }
+    ~TtsPlaybackGuard() {
+        g_tts_last_playback_end_ms.store(tts_now_ms());
+        g_tts_playback_active.fetch_sub(1);
+    }
+};
+
+bool ttsPlaybackActive() { return g_tts_playback_active.load() > 0; }
+
+long long ttsMsSinceLastPlayback() {
+    const long long last = g_tts_last_playback_end_ms.load();
+    if (last == 0) return 1LL << 40;
+    return tts_now_ms() - last;
+}
+
+static std::atomic<int> g_beep_running{0};
+
+bool startConfirmationBeep(const AppConfig& config, std::string& error) {
+    error.clear();
+    if (!config.wake_beep) return true;
+    const std::string path = config.wake_beep_path.empty()
+        ? std::string("/usr/share/aimaster/wake-beep.wav")
+        : config.wake_beep_path;
+    if (!std::filesystem::exists(path)) {
+        error = "beep file not found at " + path;
+        return false;
+    }
+    try {
+        g_beep_running.fetch_add(1);
+        std::thread([path, device = config.tts_output_device]() {
+            TtsPlaybackGuard playback_guard;
+            std::vector<std::string> args = {"/usr/bin/aplay", "-q"};
+            if (!device.empty()) {
+                args.push_back("-D");
+                args.push_back(device);
+            }
+            args.push_back(path);
+            std::vector<char*> argv;
+            for (auto& a : args) argv.push_back(a.data());
+            argv.push_back(nullptr);
+            pid_t pid = ::fork();
+            if (pid < 0) {
+                std::fprintf(stderr, "[Wake] beep failed: fork: %s\n", std::strerror(errno));
+                g_beep_running.fetch_sub(1);
+                return;
+            }
+            if (pid == 0) {
+                const int null_fd = ::open("/dev/null", O_WRONLY);
+                if (null_fd >= 0) {
+                    ::dup2(null_fd, STDOUT_FILENO);
+                    ::dup2(null_fd, STDERR_FILENO);
+                    if (null_fd > STDERR_FILENO) ::close(null_fd);
+                }
+                ::execv(argv[0], argv.data());
+                _exit(127);
+            }
+            int status = 0;
+            if (::waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                std::fprintf(stderr, "[Wake] beep playback failed (aplay status %d)\n",
+                             WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+            }
+            g_beep_running.fetch_sub(1);
+        }).detach();
+    } catch (const std::exception& ex) {
+        g_beep_running.fetch_sub(1);
+        error = std::string("beep thread failed: ") + ex.what();
+        return false;
+    }
+    return true;
+}
+
+void waitConfirmationBeep(int extra_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (g_beep_running.load() > 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (extra_ms > 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(extra_ms));
+}
 
 namespace {
 
@@ -462,6 +554,7 @@ std::string formatCommandForLog(const std::vector<std::string>& argv) {
 }
 
 bool playAudioBytes(const std::vector<unsigned char>& audio, const AppConfig& config, std::string& backend_used, std::string& error) {
+    TtsPlaybackGuard playback_guard;
     std::string path;
     if (!writeAudioTempFile(audio, path, error)) return false;
 
@@ -608,6 +701,79 @@ std::vector<PlaybackDevice> listPlaybackDevices(std::string& error) {
     return devices;
 }
 
+std::string normalizeSpeechText(const std::string& text) {
+    // Expand temperature symbols for TTS only, matching Holly's
+    // _normalize_speech_text: °C/℃ -> "degrees Celsius", °F/℉ ->
+    // "degrees Fahrenheit", and a bare ° after a number -> "degrees".
+    static const char DEG[] = "\xC2\xB0";      // °
+    static const char ORD[] = "\xC2\xBA";      // º (sometimes used as degree)
+    static const char DEG_C[] = "\xE2\x84\x83"; // ℃
+    static const char DEG_F[] = "\xE2\x84\x89"; // ℉
+
+    auto starts_with = [&](size_t i, const char* tok, size_t n) -> bool {
+        return i + n <= text.size() && std::memcmp(text.data() + i, tok, n) == 0;
+    };
+    auto is_space = [](unsigned char c) { return std::isspace(c) != 0; };
+    auto is_word = [](unsigned char c) {
+        return std::isalnum(c) != 0 || c == '_';
+    };
+    auto word_boundary_at = [&](size_t i) -> bool {
+        return i >= text.size() || !is_word(static_cast<unsigned char>(text[i]));
+    };
+
+    std::string out;
+    out.reserve(text.size() + 16);
+    const size_t n = text.size();
+    size_t i = 0;
+    while (i < n) {
+        const bool after_digit = (i > 0 && std::isdigit(static_cast<unsigned char>(text[i - 1])) != 0);
+        if (after_digit) {
+            size_t j = i;
+            while (j < n && is_space(static_cast<unsigned char>(text[j]))) ++j;
+
+            const char* spoken = nullptr;
+            size_t matched_end = j;
+
+            if (starts_with(j, DEG_C, 3)) {
+                spoken = "degrees Celsius";
+                matched_end = j + 3;
+            } else if (starts_with(j, DEG_F, 3)) {
+                spoken = "degrees Fahrenheit";
+                matched_end = j + 3;
+            } else if (starts_with(j, DEG, 2) || starts_with(j, ORD, 2)) {
+                size_t k = j + 2;
+                while (k < n && is_space(static_cast<unsigned char>(text[k]))) ++k;
+                if (k < n) {
+                    const char unit = static_cast<char>(std::toupper(static_cast<unsigned char>(text[k])));
+                    if ((unit == 'C' || unit == 'F') && word_boundary_at(k + 1)) {
+                        spoken = (unit == 'C') ? "degrees Celsius" : "degrees Fahrenheit";
+                        matched_end = k + 1;
+                    }
+                }
+                if (!spoken && starts_with(j, DEG, 2)) {
+                    // Bare ° only (not º), as in Holly's final alternative
+                    spoken = "degrees";
+                    matched_end = j + 2;
+                }
+            }
+
+            if (spoken) {
+                if (i > 0 && !is_space(static_cast<unsigned char>(text[i - 1]))) out.push_back(' ');
+                out += spoken;
+                if (matched_end < n && std::isalnum(static_cast<unsigned char>(text[matched_end])) != 0) {
+                    out.push_back(' ');
+                }
+                i = matched_end;
+                continue;
+            }
+        }
+        out.push_back(text[i]);
+        ++i;
+    }
+    return out;
+}
+
+
 SpeakCommandResult parseSpeakCommand(const std::string& command) {
     SpeakCommandResult out;
     std::string trimmed = trim_copy(command);
@@ -645,8 +811,9 @@ bool applySpeakCommand(const std::string& command, AppConfig& config, SpeakComma
 
 Json::Value buildTTSRequestPayload(const std::string& text, const AppConfig& config) {
     Json::Value payload(Json::objectValue);
-    payload["text"] = text;
-    payload["prompt"] = text;
+    const std::string spoken = normalizeSpeechText(text);
+    payload["text"] = spoken;
+    payload["prompt"] = spoken;
     if (!config.tts_voice.empty()) {
         payload["voice"] = config.tts_voice;
     }
@@ -661,6 +828,8 @@ std::string buildTTSRequestUrl(const AppConfig& config) {
     std::string url = config.tts_endpoint_url;
     url = appendQueryParam(url, "play", "0");
     url = appendQueryParam(url, "stream_audio_chunks", "1");
+    // One request is one whole sentence: stop the shim splitting it at ~240 chars.
+    url = appendQueryParam(url, "chunk", "0");
     return url;
 }
 
@@ -703,12 +872,82 @@ bool decodeBase64AudioResponse(const std::string& response_body,
 
 
 
+namespace {
+
+enum class AbbrevResult { No, Yes, NeedMore };
+
+// Decide whether the '.' at pending[dot] (followed by whitespace) belongs to an
+// abbreviation/initial rather than ending a sentence, e.g. "Dr. Smith", "J. Smith",
+// "e.g. this", "at 9 p.m. on Friday". Never splits mid-sentence when unsure of an
+// abbreviation; may return NeedMore while streaming if the next word has not arrived.
+AbbrevResult classifyDot(const std::string& s, size_t dot, bool flush_all) {
+    size_t start = dot;
+    while (start > 0) {
+        const unsigned char ch = static_cast<unsigned char>(s[start - 1]);
+        if (std::isalnum(ch) || ch == '.') --start; else break;
+    }
+    std::string token = s.substr(start, dot - start);
+    if (token.empty()) return AbbrevResult::No;
+    std::string lower = token;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+
+    static const std::set<std::string> strict = {
+        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "mt", "vs", "e.g", "i.e",
+        "capt", "col", "gen", "lt", "sgt", "rev", "hon", "approx", "dept", "fig", "inc", "ltd", "co", "corp"};
+    if (strict.count(lower)) return AbbrevResult::Yes;
+
+    // Single capital initial ("J. Smith")
+    if (token.size() == 1 && std::isupper(static_cast<unsigned char>(token[0])) &&
+        (start == 0 || std::isspace(static_cast<unsigned char>(s[start - 1])))) {
+        return AbbrevResult::Yes;
+    }
+
+    // Dotted abbreviations such as a.m, p.m, u.k, u.s, u.s.a: sentence end only if the
+    // next word looks like the start of a new sentence (capital letter).
+    bool dotted = lower.size() >= 3 && lower.find('.') != std::string::npos;
+    if (dotted) {
+        for (size_t k = 0; k < lower.size(); ++k) {
+            const bool want_letter = (k % 2 == 0);
+            const bool is_letter = std::isalpha(static_cast<unsigned char>(lower[k])) != 0;
+            if (want_letter != is_letter || (!want_letter && lower[k] != '.')) { dotted = false; break; }
+        }
+    }
+    if (dotted) {
+        size_t n = dot + 1;
+        while (n < s.size() && std::isspace(static_cast<unsigned char>(s[n]))) ++n;
+        if (n >= s.size()) return flush_all ? AbbrevResult::No : AbbrevResult::NeedMore;
+        return std::isupper(static_cast<unsigned char>(s[n])) ? AbbrevResult::No : AbbrevResult::Yes;
+    }
+    return AbbrevResult::No;
+}
+
+} // namespace
+
 std::vector<std::string> extractSpeakableChunks(std::string& pending_text, bool flush_all) {
     std::vector<std::string> out;
     size_t sentence_start = 0;
     for (size_t i = 0; i < pending_text.size(); ++i) {
         const char c = pending_text[i];
-        const bool boundary = (c == '.' || c == '!' || c == '?' || c == '\n');
+        bool boundary = false;
+        if (c == '\n') {
+            boundary = true;
+        } else if (c == '.' || c == '!' || c == '?') {
+            if (i + 1 == pending_text.size()) {
+                // During streaming, a trailing '.' may still be the start of a
+                // decimal (e.g. "6." then "2deg"). Only treat end-of-buffer '.'
+                // as a sentence end when flushing. '!' and '?' are safe to end
+                // a sentence immediately.
+                boundary = (c != '.') || flush_all;
+            } else {
+                const unsigned char next = static_cast<unsigned char>(pending_text[i + 1]);
+                boundary = std::isspace(next) != 0;
+                if (boundary && c == '.') {
+                    const AbbrevResult r = classifyDot(pending_text, i, flush_all);
+                    if (r == AbbrevResult::NeedMore) break;  // wait for more text
+                    if (r == AbbrevResult::Yes) boundary = false;
+                }
+            }
+        }
         if (!boundary) continue;
 
         std::string chunk = trim_copy(pending_text.substr(sentence_start, i - sentence_start + 1));
@@ -769,7 +1008,10 @@ static bool parseStreamedAudioChunks(const std::string& response_body,
     return true;
 }
 
-static bool speakTextNow(const std::string& text, const AppConfig& config) {
+// Request audio for one piece of text. Fills audio_chunks (WAV bytes, in order).
+static bool synthesizeText(const std::string& text,
+                           const AppConfig& config,
+                           std::vector<std::vector<unsigned char>>& audio_chunks) {
     if (!config.tts_enabled) return true;
     if (trim_copy(text).empty()) return true;
 
@@ -831,7 +1073,6 @@ static bool speakTextNow(const std::string& text, const AppConfig& config) {
 
     std::string error;
     const bool looks_like_wav = response.size() >= 12 && response.compare(0, 4, "RIFF") == 0 && response.compare(8, 4, "WAVE") == 0;
-    std::vector<std::vector<unsigned char>> audio_chunks;
     if (content_type == "application/x-ndjson" || response.find("\"audio_b64_wav\"") != std::string::npos) {
         if (!parseStreamedAudioChunks(response, audio_chunks, error)) {
             std::cerr << "[Warn] TTS response invalid"
@@ -854,18 +1095,36 @@ static bool speakTextNow(const std::string& text, const AppConfig& config) {
         audio_chunks.push_back(std::move(audio.audio_bytes));
     }
 
+    std::cerr << "[Info] TTS audio ready after " << elapsed_ms << "ms"
+              << " (chunks=" << audio_chunks.size()
+              << ", text=\"" << preview << "\")\n";
+    return true;
+}
+
+// Play already-synthesised audio chunks in order (blocks until finished).
+static bool playAudioChunks(const std::vector<std::vector<unsigned char>>& audio_chunks,
+                            const AppConfig& config,
+                            const std::string& text) {
     std::string backend_used;
+    std::string error;
     for (const auto& chunk : audio_chunks) {
         if (!playAudioBytes(chunk, config, backend_used, error)) {
             std::cerr << "[Warn] TTS playback failed"
                       << " (backend=" << (backend_used.empty() ? "unknown" : backend_used)
-                      << ", text=\"" << preview << "\"): "
+                      << ", text=\"" << log_preview(text) << "\"): "
                       << error << "\n";
             return false;
         }
     }
-
     return true;
+}
+
+static bool speakTextNow(const std::string& text, const AppConfig& config) {
+    if (!config.tts_enabled) return true;
+    if (trim_copy(text).empty()) return true;
+    std::vector<std::vector<unsigned char>> audio_chunks;
+    if (!synthesizeText(text, config, audio_chunks)) return false;
+    return playAudioChunks(audio_chunks, config, text);
 }
 
 
@@ -874,6 +1133,9 @@ bool maybeSpeakText(const std::string& text, const AppConfig& config) {
 }
 
 StreamingTTSPlayer::StreamingTTSPlayer(const AppConfig& config) : config_(config) {
+    // Two stages so the next sentence is synthesised while the current one plays:
+    // worker_ (synthesis) -> play_queue_ -> player_ (playback, strictly in order).
+    player_ = std::thread(&StreamingTTSPlayer::playbackLoop, this);
     worker_ = std::thread(&StreamingTTSPlayer::workerLoop, this);
 }
 
@@ -901,6 +1163,12 @@ void StreamingTTSPlayer::finish() {
     lock.unlock();
     cv_.notify_one();
     if (worker_.joinable()) worker_.join();
+    {
+        std::lock_guard<std::mutex> play_lock(play_mutex_);
+        synth_done_ = true;
+    }
+    play_cv_.notify_one();
+    if (player_.joinable()) player_.join();
     finished_ = true;
 }
 
@@ -917,6 +1185,44 @@ void StreamingTTSPlayer::workerLoop() {
             chunk = std::move(queue_.front());
             queue_.pop();
         }
-        (void)speakTextNow(chunk, config_);
+        // Never let an exception escape a thread (that would std::terminate the service).
+        try {
+            if (!config_.tts_enabled || trim_copy(chunk).empty()) continue;
+            PlayItem item;
+            item.text = std::move(chunk);
+            if (!synthesizeText(item.text, config_, item.audio)) continue;
+            {
+                std::lock_guard<std::mutex> play_lock(play_mutex_);
+                play_queue_.push(std::move(item));
+            }
+            play_cv_.notify_one();
+        } catch (const std::exception& e) {
+            std::cerr << "[Warn] TTS synthesis thread error: " << e.what() << "\n";
+        } catch (...) {
+            std::cerr << "[Warn] TTS synthesis thread error: unknown\n";
+        }
+    }
+}
+
+void StreamingTTSPlayer::playbackLoop() {
+    for (;;) {
+        PlayItem item;
+        {
+            std::unique_lock<std::mutex> lock(play_mutex_);
+            play_cv_.wait(lock, [&]{ return synth_done_ || !play_queue_.empty(); });
+            if (play_queue_.empty()) {
+                if (synth_done_) break;
+                continue;
+            }
+            item = std::move(play_queue_.front());
+            play_queue_.pop();
+        }
+        try {
+            (void)playAudioChunks(item.audio, config_, item.text);
+        } catch (const std::exception& e) {
+            std::cerr << "[Warn] TTS playback thread error: " << e.what() << "\n";
+        } catch (...) {
+            std::cerr << "[Warn] TTS playback thread error: unknown\n";
+        }
     }
 }

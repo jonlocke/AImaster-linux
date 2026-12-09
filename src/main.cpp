@@ -21,6 +21,8 @@
 #include "route_context.h"
 #include "linux_integrations.hpp"
 #include "hid_button.h"
+#include "incoming_api.h"
+#include "wakeword.h"
 #include <atomic>
 #include <thread>
 
@@ -237,7 +239,8 @@ static void button_monitor_loop() {
     while (!g_button_thread_stop.load(std::memory_order_relaxed)) {
         const bool int_active = SerialINT_IsActive();
         const bool test_mode = ButtonMonitor_IsActive();
-        const bool should_poll = int_active || test_mode;
+        const bool wake_poll = wakeEnabled();  // the case switch is watched even outside INT mode
+        const bool should_poll = int_active || test_mode || wake_poll;
         const bool use_serial = int_active;
 
         update_listening_spinner(int_active && micRecordingActive(), use_serial);
@@ -258,6 +261,33 @@ static void button_monitor_loop() {
 
         const int state = poll_button();
         if (state != BUTTON_NO_CHANGE) {
+            // Lid shut arms wake word mode; lid open (or the button held) is button-only,
+            // because the red button cannot be pressed with the lid shut.
+            const bool lid_shut = (state == BUTTON_LID_CLOSED);
+            // Announce on the first reading too, so a lid that is already
+            // open or shut at start-up still appears in the journal.
+            static bool wake_state_announced = false;
+            if (wake_poll && (lid_shut != wakeArmed() || !wake_state_announced)) {
+                wakeSetArmed(lid_shut);
+                wake_state_announced = true;
+                std::string msg;
+                if (lid_shut && wakeAvailable()) msg = "[Wake] Lid shut: wake word on. Say \"Hey Sam\".";
+                else if (lid_shut && wakeFailed()) msg = "[Wake] Lid shut, but the wake word is unavailable. Button only.";
+                else if (lid_shut) msg = "[Wake] Lid shut: wake word will arm once the detector has loaded.";
+                else msg = "[Wake] Lid open: button only.";
+                std::fprintf(stderr, "%s\n", msg.c_str());  // journal copy
+                setCurrentCommandSource(use_serial ? CommandSource::SERIAL : CommandSource::CONSOLE);
+                route_output(msg, true);
+                if (!int_active && !test_mode) {
+                    rl_on_new_line();
+                    rl_redisplay();
+                }
+            }
+            if (!int_active && !test_mode) {
+                // Outside INT mode the button itself does nothing, as before.
+                std::this_thread::sleep_for(20ms);
+                continue;
+            }
             update_listening_spinner(false, use_serial);
             const CommandSource src = use_serial ? CommandSource::SERIAL : CommandSource::CONSOLE;
             setCurrentCommandSource(src);
@@ -388,11 +418,24 @@ startSerialListener([&](const std::string& line) {
         }, mic_status);
         if (!mic_status.empty()) std::cout << mic_status << std::endl;
     }
+    wakeStart(config, [](const std::string& msg, bool recording) {
+        const bool use_serial = SerialINT_IsActive();
+        setCurrentCommandSource(use_serial ? CommandSource::SERIAL : CommandSource::CONSOLE);
+        route_output(msg, true);
+        if (recording) return;  // the listening spinner takes over in INT mode
+        if (use_serial) {
+            route_output("-> ", false);
+        } else {
+            rl_on_new_line();
+            rl_redisplay();
+        }
+    });
     {
         std::string bt_status;
         configureBluetoothReconnectService(config, bt_status);
         if (!bt_status.empty()) std::cout << bt_status << std::endl;
     }
+    startIncomingApi(config);  // incoming message API (src/incoming_api.cpp)
 
     while (true) {
         std::string prompt;
@@ -454,8 +497,10 @@ startSerialListener([&](const std::string& line) {
     write_history(histFile.c_str());
     g_button_thread_stop.store(true, std::memory_order_relaxed);
     if (g_button_thread.joinable()) g_button_thread.join();
+    wakeStop();
     stopBluetoothReconnectService();
     stopMicHotkeyService();
+    stopIncomingApi();
 
     return 0;
 }

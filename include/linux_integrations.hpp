@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -40,6 +41,10 @@ bool startMicRecording(AppConfig& config, std::string& status);
 bool stopMicRecording(AppConfig& config, std::string& status);
 std::string micServiceStatus(const AppConfig& config);
 bool micRecordingActive();
+// Wake word support: start recording with audio captured just before the wake phrase.
+bool startMicRecordingWithPreroll(AppConfig& config, const std::vector<int16_t>& preroll, std::string& status);
+std::string micRecordingPath();
+bool micServiceBusy();  // recording or transcribing
 
 std::vector<BluetoothDeviceInfo> scanBluetoothDevices(const AppConfig& config, std::string& error);
 std::vector<BluetoothDeviceInfo> listKnownBluetoothDevices(std::string& error);

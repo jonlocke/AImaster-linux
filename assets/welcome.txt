@@ -1,6 +1,6 @@
-HH   HH  OOOOO  LL      LL    YY   YY        6666   0000   0000
-HH   HH OO   OO LL      LL     YY YY        66     00  00 00  00
-HHHHHHH OO   OO LL      LL      YYY        66      00  00 00  00
-HH   HH OO   OO LL      LL      YYY        66666   00  00 00  00
-HH   HH OO   OO LL      LL      YYY        66  66  00  00 00  00
-HH   HH  OOOOO  LLLLLLL LLLLLLL YYY         6666    0000   0000
+  SSSSS   AAA   MM   MM       2222    0000   0000   0000
+ SS      AA AA  MMM MMM      22  22  00  00 00  00 00  00
+ SSSSS  AA   AA MM M MM          22  00  00 00  00 00  00
+     SS AAAAAAA MM   MM        222   00  00 00  00 00  00
+SS   SS AA   AA MM   MM       22     00  00 00  00 00  00
+ SSSSS  AA   AA MM   MM      222222   0000   0000   0000

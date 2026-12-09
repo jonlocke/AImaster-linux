@@ -10,7 +10,9 @@
 #include "tool_plugins.hpp"
 #include "tts.hpp"
 #include "linux_integrations.hpp"
+#include "answer_filter.h"
 #include "hid_button.h"
+#include "tess_relay.h"
 
 #include <curl/curl.h>
 #include <algorithm>
@@ -314,11 +316,11 @@ namespace {
 
     class ThinkingSpinner {
     public:
-        explicit ThinkingSpinner(bool use_serial) : use_serial_(use_serial) {}
+        explicit ThinkingSpinner(bool use_serial, bool quiet = false) : use_serial_(use_serial), quiet_(quiet) {}
 
         void start() {
             active_.store(true, std::memory_order_relaxed);
-            writeThinkingStatusRaw("[Thinking -]", use_serial_);
+            emit("[Thinking -]");
             worker_ = std::thread([this]() {
                 static constexpr char frames[] = {'-', '/', '-', '\\'};
                 std::size_t idx = 1;
@@ -329,7 +331,7 @@ namespace {
                     std::string update = "\b\b";
                     update.push_back(frames[idx]);
                     update.push_back(']');
-                    writeThinkingStatusRaw(update, use_serial_);
+                    emit(update);
                     idx = (idx + 1) % 4;
                 }
             });
@@ -338,7 +340,7 @@ namespace {
         void stop(bool newline) {
             const bool was_active = active_.exchange(false, std::memory_order_relaxed);
             if (worker_.joinable()) worker_.join();
-            if (was_active && newline) writeThinkingStatusRaw("\n", use_serial_);
+            if (was_active && newline) emit("\n");
         }
 
         ~ThinkingSpinner() {
@@ -346,17 +348,41 @@ namespace {
         }
 
     private:
+        void emit(const std::string& t) { if (!quiet_) writeThinkingStatusRaw(t, use_serial_); }
         bool use_serial_ = false;
+        bool quiet_ = false;
         std::atomic<bool> active_{false};
         std::thread worker_;
     };
 }
+
+// Set by submitChatTurn (chat mode speak=false) on the worker thread only.
+static thread_local bool tl_chat_no_speak = false;
+
+// Trading-gate origin (Jon, 5 Dec 2026). Threads that serve the incoming API are
+// marked remote for their whole life; only turns on other threads (console, serial,
+// mic, wake word) send the X-AImaster-Origin: local header to sam-tools.
+void setAimasterLocalOrigin(bool on);   // chat_provider.cpp
+static thread_local bool tl_remote_origin = false;
+void markThreadRemoteOrigin() { tl_remote_origin = true; }
+namespace {
+struct RemoteOriginScope {
+    bool prev;
+    RemoteOriginScope() : prev(tl_remote_origin) { tl_remote_origin = true; }
+    ~RemoteOriginScope() { tl_remote_origin = prev; }
+};
+struct LocalOriginScope {
+    LocalOriginScope() { setAimasterLocalOrigin(!tl_remote_origin); }
+    ~LocalOriginScope() { setAimasterLocalOrigin(false); }
+};
+}  // namespace
 
 // ---- Send message to configured provider ----
 static bool sendMessageToOllama(const std::string& query,
                                 std::vector<Json::Value>& chatHistory,
                                 const AppConfig& config) {
     diag_log("[DIAG] sendMessage caller src=%d\n", (int)getCurrentCommandSource());
+    LocalOriginScope origin_scope;
     ensure_session_prompt(chatHistory, config);
     const std::size_t history_start = chatHistory.size();
     Json::Value msg;
@@ -372,16 +398,39 @@ static bool sendMessageToOllama(const std::string& query,
     const CommandSource prev = getCurrentCommandSource();
     setCurrentCommandSource(prev);
     const bool use_serial_spinner = (prev == CommandSource::SERIAL);
-    ThinkingSpinner spinner(use_serial_spinner);
+    ThinkingSpinner spinner(use_serial_spinner, isOutputQuiet());
     spinner.start();
     streamData.start_time = std::chrono::high_resolution_clock::now();
 
     std::unique_ptr<StreamingTTSPlayer> tts_player;
-    if (config.tts_enabled) tts_player = std::make_unique<StreamingTTSPlayer>(config);
+    if (config.tts_enabled && !tl_chat_no_speak) tts_player = std::make_unique<StreamingTTSPlayer>(config);
 
     bool ok = false;
     bool history_committed = false;
     constexpr int kMaxToolRounds = 8;
+
+    // Answer-marker filter (src/answer_filter.cpp). Applies only to Sam's FINAL text
+    // reply: tool-call turns, tool results and intermediate tool-loop turns are never
+    // passed through it.
+    AnswerFilter answer_filter;
+    auto emit_text = [&](const std::string& t) {
+        if (t.empty()) return;
+        route_output(t);
+        if (!serial_available) {
+            std::ofstream log("log.txt", std::ios::app);
+            if (log.is_open()) { log << t; log.flush(); }
+        }
+        streamData.collected += t;
+        if (tts_player) tts_player->pushText(t);
+    };
+    auto finalize_answer = [&](const std::string& raw) -> std::string {
+        bool found = false;
+        std::string ans = extractAnswer(raw, &found);
+        std::cerr << "[AnswerFilter] raw_chars=" << raw.size()
+                  << " marker=" << (found ? "found" : "missing")
+                  << " answer_chars=" << ans.size() << std::endl;
+        return ans;
+    };
 
     for (int round = 0; round < kMaxToolRounds; ++round) {
         if (round == 0 && has_tools) {
@@ -428,13 +477,7 @@ static bool sendMessageToOllama(const std::string& query,
                             ).count();
                             route_output(std::string("[Response ") + std::to_string(elapsed) + "ms]", true);
                         }
-                        route_output(text);
-                        if (!serial_available) {
-                            std::ofstream log("log.txt", std::ios::app);
-                            if (log.is_open()) { log << text; log.flush(); }
-                        }
-                        streamData.collected += text;
-                        if (tts_player) tts_player->pushText(text);
+                        emit_text(answer_filter.feed(text));
                     },
                     [&](const std::string& line) {
                         diag_log("%s\n", line.c_str());
@@ -444,6 +487,7 @@ static bool sendMessageToOllama(const std::string& query,
 
                 if (!ok) {
                     if (!streamData.first_chunk_received) spinner.stop(true);
+                    emit_text(answer_filter.finish());
                     route_output(std::string("[Error] ") + providerResult.error_message, true);
                     if (providerResult.stream_interrupted) route_output("[Warning] Upstream stream ended early; partial output may be incomplete.", true);
                     chatHistory.resize(history_start);
@@ -455,7 +499,9 @@ static bool sendMessageToOllama(const std::string& query,
                 Json::Value reply = providerResult.assistant_message;
                 if (!reply.isObject()) reply = Json::Value(Json::objectValue);
                 reply["role"] = reply.get("role", "assistant");
-                reply["content"] = providerResult.assistant_content;
+                emit_text(answer_filter.finish());
+                const std::string final_text = finalize_answer(providerResult.assistant_content);
+                reply["content"] = final_text;
                 if (!providerResult.usage.isNull()) reply["usage"] = providerResult.usage;
 
                 if (!streamData.first_chunk_received) spinner.stop(true);
@@ -463,7 +509,7 @@ static bool sendMessageToOllama(const std::string& query,
                 setCurrentCommandSource(prev);
                 if (tts_player) tts_player->finish();
                 chatHistory.push_back(reply);
-                saveCodeBlocks(providerResult.assistant_content);
+                saveCodeBlocks(final_text);
                 return true;
             }
         }
@@ -483,13 +529,7 @@ static bool sendMessageToOllama(const std::string& query,
                     ).count();
                     route_output(std::string("[Response ") + std::to_string(elapsed) + "ms]", true);
                 }
-                route_output(text);
-                if (!serial_available) {
-                    std::ofstream log("log.txt", std::ios::app);
-                    if (log.is_open()) { log << text; log.flush(); }
-                }
-                streamData.collected += text;
-                if (tts_player) tts_player->pushText(text);
+                emit_text(answer_filter.feed(text));
             },
             [&](const std::string& line) {
                 diag_log("%s\n", line.c_str());
@@ -499,6 +539,7 @@ static bool sendMessageToOllama(const std::string& query,
 
         if (!ok) {
             if (!streamData.first_chunk_received) spinner.stop(true);
+            emit_text(answer_filter.finish());
             route_output(std::string("[Error] ") + providerResult.error_message, true);
             if (providerResult.stream_interrupted) route_output("[Warning] Upstream stream ended early; partial output may be incomplete.", true);
             if (!history_committed) chatHistory.resize(history_start);
@@ -534,6 +575,11 @@ static bool sendMessageToOllama(const std::string& query,
             continue;
         }
 
+        // Final text reply only: tool-call turns `continue`d above and never reach here.
+        if (stream_response) emit_text(answer_filter.finish());
+        const std::string final_text = finalize_answer(providerResult.assistant_content);
+        reply["content"] = final_text;
+
         if (!stream_response) {
             if (!streamData.first_chunk_received) {
                 streamData.first_chunk_received = true;
@@ -543,16 +589,16 @@ static bool sendMessageToOllama(const std::string& query,
                 ).count();
                 route_output(std::string("[Response ") + std::to_string(elapsed) + "ms]", true);
             }
-            if (!providerResult.assistant_content.empty()) {
-                route_output(providerResult.assistant_content);
+            if (!final_text.empty()) {
+                route_output(final_text);
                 if (!serial_available) {
                     std::ofstream log("log.txt", std::ios::app);
                     if (log.is_open()) {
-                        log << providerResult.assistant_content;
+                        log << final_text;
                         log.flush();
                     }
                 }
-                if (tts_player) tts_player->pushText(providerResult.assistant_content);
+                if (tts_player) tts_player->pushText(final_text);
             }
         }
 
@@ -562,7 +608,7 @@ static bool sendMessageToOllama(const std::string& query,
         if (tts_player) tts_player->finish();
 
         chatHistory.push_back(reply);
-        saveCodeBlocks(providerResult.assistant_content);
+        saveCodeBlocks(final_text);
         return true;
     }
 
@@ -580,6 +626,75 @@ static std::atomic<bool> g_serial_int_active{false};
 static std::atomic<bool> g_button_monitor_active{false};
 static std::vector<Json::Value> g_chatHistory;
 static std::mutex g_chatHistoryMutex;
+
+// ---- "Ask Tess / Ask Helena" relay (Jon approved 7 Dec 2026) -------------------
+// Local turns only (mic / wake word / serial INT): "ask Tess/Helena ...",
+// "tell her ...", "say goodbye to Tess/Helena". "ask her" goes to whoever Sam
+// last spoke to. Sends to the incoming chat API (src/tess_relay.cpp) and
+// prints + speaks the reply. Never reachable from the incoming API threads.
+static bool tryTessRelay(const std::string& line, AppConfig& config) {
+    if (tl_remote_origin) return false;
+    TessRelayPlan plan;
+    if (!tessRelayParse(line, plan)) return false;
+    const std::string who = (plan.target == "helena") ? "Helena" : "Tess";
+
+    auto speak = [&](const std::string& prefix, const std::string& body, const std::string& voice) {
+        if (!config.tts_enabled || body.empty()) return;
+        if (voice.empty() || voice == config.tts_voice) {
+            StreamingTTSPlayer p(config);
+            p.pushText(prefix + body);
+            p.finish();
+            return;
+        }
+        if (!prefix.empty()) {
+            StreamingTTSPlayer pp(config);
+            pp.pushText(prefix);
+            pp.finish();
+        }
+        AppConfig vc = config;
+        vc.tts_voice = voice;
+        StreamingTTSPlayer bp(vc);
+        bp.pushText(body);
+        bp.finish();
+    };
+
+    if (plan.kind == TessRelayPlan::SEND || !plan.text.empty()) {
+        std::lock_guard<std::mutex> lock(g_chatHistoryMutex);
+        route_output("", true);
+        route_output("[To " + who + "] " + plan.text, true);
+    }
+    const TessRelayResult res = tessRelayRun(plan, [&](const std::string& what) {
+        std::lock_guard<std::mutex> lock(g_chatHistoryMutex);
+        if (what == "asking") {
+            speak("", "Asking " + who + ".", "");
+        } else if (what == "warming") {
+            route_output("[" + who + " is warming up; her model is loading, this can take a couple of minutes]", true);
+            speak("", who + " is warming up. One moment.", "");
+        }
+    });
+    const std::string res_who = (res.target == "helena") ? "Helena" : "Tess";
+
+    std::lock_guard<std::mutex> lock(g_chatHistoryMutex);
+    if (!res.ok) {
+        route_output("[" + res_who + "] " + res.error, true);
+        speak("", res.error, "");
+    } else if (res.reply.empty()) {
+        route_output("[" + res_who + "] There is no open chat with " + res_who + " to end.", true);
+        speak("", "I don't have a chat with " + res_who + " open.", "");
+    } else {
+        route_output("[" + res_who + "] " + res.reply, true);
+        speak(res.first ? (res_who + " says: ") : "", res.reply, tessRelayVoice(res.target));
+        ensure_session_prompt(g_chatHistory, config);
+        g_chatHistory.push_back(make_message("user", res.ended
+            ? std::string("Jon asked you to say goodbye to ") + res_who + "."
+            : "Jon asked you to pass this to " + res_who + ": " + res.sent));
+        g_chatHistory.push_back(make_message("assistant", (res.ended
+            ? "I said goodbye to " + res_who + ". She replied: "
+            : res_who + " replied: ") + res.reply));
+    }
+    route_output(SerialINT_IsActive() ? std::string("-> ") : modelPrompt(config, "> "), false);
+    return true;
+}
 enum class ReadStage { Idle=0, WaitingContext, WaitingFilename, WaitingContextPresetFile, WaitingPickIndex_ContextKnown, WaitingPickIndex_ThenAskContext };
 static std::atomic<ReadStage> g_read_stage{ReadStage::Idle};
 static std::string g_read_context;
@@ -657,6 +772,8 @@ void SerialINT_HandleLine(const std::string& line, AppConfig& config) {
         return;
     }
 
+
+    if (tryTessRelay(line, config)) return;
 
     // Try RAG first (if active and enabled)
     std::string rag_answer;
@@ -1294,6 +1411,8 @@ void submitMicTranscript(const std::string& transcript, AppConfig& config) {
 
     route_output("[Mic] " + clean, true);
 
+    if (tryTessRelay(clean, config)) return;
+
     std::string rag_answer;
     if (rag_int::TryRAGAnswer(clean, rag_answer, /*k=*/config.rag_chunks, /*threshold=*/config.rag_threshold)) {
         route_output(rag_answer, true);
@@ -1302,6 +1421,133 @@ void submitMicTranscript(const std::string& transcript, AppConfig& config) {
 
     std::lock_guard<std::mutex> lock(g_chatHistoryMutex);
     sendMessageToOllama(clean, g_chatHistory, config);
+}
+
+// Incoming API message (src/incoming_api.cpp). Runs on the incoming-API worker
+// thread and holds the same turn lock as console, serial and mic turns, so it
+// never overlaps another conversation turn.
+static void speakIncomingNotice(const AppConfig& config, const std::string& notice_voice,
+                                const std::string& prefix, const std::string& body) {
+    const std::string sam = config.tts_voice.empty() ? std::string("<unset>") : config.tts_voice;
+    AppConfig body_cfg = config;
+    if (!notice_voice.empty()) body_cfg.tts_voice = notice_voice;
+    const std::string body_voice = body_cfg.tts_voice.empty() ? sam : body_cfg.tts_voice;
+    if (prefix.empty()) {
+        std::cerr << "[IncomingAPI] Incoming TTS body voice=" << body_voice
+                  << " (no announcement prefix; Sam reply voice=" << sam << ")" << std::endl;
+        StreamingTTSPlayer notice(body_cfg);
+        notice.pushText(body);
+        notice.finish();
+        return;
+    }
+    const bool split = !notice_voice.empty() && notice_voice != config.tts_voice;
+    if (!split) {
+        std::cerr << "[IncomingAPI] Incoming TTS voice=" << sam
+                  << " (Sam reply voice=" << sam << ")" << std::endl;
+        StreamingTTSPlayer notice(config);
+        notice.pushText(prefix + body);
+        notice.finish();
+        return;
+    }
+    std::cerr << "[IncomingAPI] Incoming TTS prefix voice=" << sam
+              << " body voice=" << body_voice
+              << " (Sam reply voice=" << sam << ")" << std::endl;
+    {
+        StreamingTTSPlayer prefix_player(config);
+        prefix_player.pushText(prefix);
+        prefix_player.finish();
+    }
+    StreamingTTSPlayer body_player(body_cfg);
+    body_player.pushText(body);
+    body_player.finish();
+}
+
+bool submitIncomingMessage(const std::string& from, const std::string& text,
+                           AppConfig& config, std::string* reply_out,
+                           const std::string& notice_voice) {
+    RemoteOriginScope remote_origin;
+    std::lock_guard<std::mutex> lock(g_chatHistoryMutex);
+    route_output("", true);
+    route_output("[Incoming from " + from + "] " + text, true);
+    if (config.tts_enabled) {
+        speakIncomingNotice(config, notice_voice, "Message from " + from + ": ", text);
+    }
+    const std::string prompt = "Incoming message from " + from + ": " + text +
+                               "\n\nRead it and propose a solution.";
+    const bool ok = sendMessageToOllama(prompt, g_chatHistory, config);
+    if (reply_out && !g_chatHistory.empty()) {
+        const Json::Value& last = g_chatHistory.back();
+        if (last.isObject() && last.get("role", "").asString() == "assistant" && last["content"].isString())
+            *reply_out = last["content"].asString();
+    }
+    route_output(SerialINT_IsActive() ? std::string("-> ") : modelPrompt(config, "> "), false);
+    return ok;
+}
+
+// Chat-mode turn for the incoming API (src/incoming_api.cpp). Works on the
+// caller's own per-conversation history, not g_chatHistory, but takes the same
+// turn lock so it never overlaps console, serial, mic or /message turns.
+bool submitChatTurn(const std::string& conv_id, const std::string& from, const std::string& text,
+                    AppConfig& config, std::vector<Json::Value>& history,
+                    bool speak, bool print, std::string* reply_out,
+                    const std::string& notice_voice) {
+    RemoteOriginScope remote_origin;
+    std::lock_guard<std::mutex> lock(g_chatHistoryMutex);
+    struct Scope {
+        Scope(bool quiet, bool no_speak) { setQuietOutput(quiet); tl_chat_no_speak = no_speak; }
+        ~Scope() { setQuietOutput(false); tl_chat_no_speak = false; }
+    } scope(!print, !speak);
+
+    // Chat-mode framing: a per-conversation system note, and the sender is
+    // named only on the first user turn. Prefixing every turn with
+    // "[from X]" made the model greet the sender each time.
+    // The spoken "X says:" announcement and the printed "from X" marker
+    // follow the same rule: first turn only.
+    ensure_session_prompt(history, config);
+    bool first_user = true;
+    for (const auto& m : history) {
+        if (m.isObject() && m.get("role", "").asString() == "user") { first_user = false; break; }
+    }
+    route_output("", true);
+    if (first_user)
+        route_output("[Chat " + conv_id + " from " + from + "] " + text, true);
+    else
+        route_output("[Chat " + conv_id + "] " + text, true);
+    const std::string announce = first_user ? (from + " says: ") : std::string();
+    std::cerr << "[IncomingAPI] Chat " << conv_id
+              << (first_user ? " first turn, announce prefix" : " later turn, no announce prefix")
+              << (speak ? " (speaking)" : " (speak=false)") << std::endl;
+    if (speak && config.tts_enabled) {
+        speakIncomingNotice(config, notice_voice, announce, text);
+    }
+    if (first_user) {
+        const std::string style =
+            "You are chatting with " + from +
+            " via the API. Greet them only on the first turn; after that, reply directly "
+            "without greetings or restating their name. Keep replies concise.";
+        if (!history.empty() && history[0].isObject() && history[0].get("role", "").asString() == "system") {
+            std::string sys = history[0].get("content", "").asString();
+            if (sys.find("You are chatting with ") == std::string::npos) {
+                if (!sys.empty() && sys.back() != '\n') sys += "\n";
+                if (!sys.empty()) sys += "\n";
+                sys += style;
+                history[0]["content"] = sys;
+            }
+        } else {
+            history.insert(history.begin(), make_message("system", style));
+        }
+    }
+    const std::string query = first_user
+        ? (std::string("This is the first message from ") + from + ": " + text)
+        : text;
+    const bool ok = sendMessageToOllama(query, history, config);
+    if (reply_out && !history.empty()) {
+        const Json::Value& last = history.back();
+        if (last.isObject() && last.get("role", "").asString() == "assistant" && last["content"].isString())
+            *reply_out = last["content"].asString();
+    }
+    route_output(SerialINT_IsActive() ? std::string("-> ") : modelPrompt(config, "> "), false);
+    return ok;
 }
 
 bool ReadAwait_IsActive() { return g_read_stage.load(std::memory_order_relaxed) != ReadStage::Idle; }

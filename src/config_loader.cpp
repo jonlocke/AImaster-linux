@@ -120,6 +120,16 @@ bool loadConfig(const std::string& path, AppConfig& out) {
         else if (key == "hid_input_name") out.hid_input_name = val;
         else if (key == "hid_button_code") { int v; if (parse_int(val, v) && v >= 0) out.hid_button_code = v; }
         else if (key == "hid_debounce_ms") { int v; if (parse_int(val, v) && v >= 0) out.hid_debounce_ms = v; }
+        else if (key == "wake_enabled") { bool v; if (parse_bool(val, v)) out.wake_enabled = v; }
+        else if (key == "wake_backend") out.wake_backend = val;
+        else if (key == "wake_phrase") out.wake_phrase = val;
+        else if (key == "wake_silence_ms") { int v; if (parse_int(val, v) && v >= 300) out.wake_silence_ms = v; }
+        else if (key == "wake_max_record_s") { int v; if (parse_int(val, v) && v >= 3) out.wake_max_record_s = v; }
+        else if (key == "wake_min_confidence") { double v; if (parse_double(val, v) && v >= 0.0 && v <= 1.0) out.wake_min_confidence = v; }
+        else if (key == "wake_model_path") out.wake_model_path = val;
+        else if (key == "wake_library_path") out.wake_library_path = val;
+        else if (key == "wake_beep") { bool v; if (parse_bool(val, v)) out.wake_beep = v; }
+        else if (key == "wake_beep_path") out.wake_beep_path = val;
         else if (key == "bluetooth_scan_seconds") { int v; if (parse_int(val, v) && v > 0) out.bluetooth_scan_seconds = v; }
         else if (key == "extra_header") parse_extra_header(val, out.extra_headers);
         else if (key == "rag_chunks") { int v; if (parse_int(val, v) && v > 0) out.rag_chunks = v; }
@@ -192,6 +202,16 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     if (!cfg.hid_input_name.empty()) out << "hid_input_name=" << cfg.hid_input_name << "\n";
     if (cfg.hid_button_code >= 0) out << "hid_button_code=" << cfg.hid_button_code << "\n";
     out << "hid_debounce_ms=" << cfg.hid_debounce_ms << "\n";
+    out << "wake_enabled=" << (cfg.wake_enabled ? "true" : "false") << "\n";
+    out << "wake_backend=" << cfg.wake_backend << "\n";
+    out << "wake_phrase=" << cfg.wake_phrase << "\n";
+    out << "wake_silence_ms=" << cfg.wake_silence_ms << "\n";
+    out << "wake_max_record_s=" << cfg.wake_max_record_s << "\n";
+    out << "wake_min_confidence=" << cfg.wake_min_confidence << "\n";
+    out << "wake_model_path=" << cfg.wake_model_path << "\n";
+    out << "wake_library_path=" << cfg.wake_library_path << "\n";
+    out << "wake_beep=" << (cfg.wake_beep ? "true" : "false") << "\n";
+    if (!cfg.wake_beep_path.empty()) out << "wake_beep_path=" << cfg.wake_beep_path << "\n";
     out << "bluetooth_scan_seconds=" << cfg.bluetooth_scan_seconds << "\n";
     for (const auto& kv : cfg.extra_headers) out << "extra_header=" << kv.first << ": " << kv.second << "\n";
     out << "rag_chunks=" << cfg.rag_chunks << "\n";

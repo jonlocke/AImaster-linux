@@ -4,6 +4,7 @@
 #include "command_exec.h"
 #include "ollama_client.h"
 #include "route_context.h"
+#include "wakeword.h"
 
 #include <curl/curl.h>
 #include <fcntl.h>
@@ -17,11 +18,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -42,6 +45,10 @@ struct MicServiceState {
     bool transcribing = false;
     pid_t recorder_pid = -1;
     std::string audio_path;
+    std::vector<int16_t> pending_preroll;  // set by wake mode before starting
+    std::vector<int16_t> preroll;          // prepended to the WAV on stop
+    bool pending_wake = false;             // next recording was started by the wake word
+    bool wake_recording = false;           // current recording was started by the wake word
     std::chrono::steady_clock::time_point last_press = std::chrono::steady_clock::time_point::min();
 };
 
@@ -331,6 +338,85 @@ std::string transcribe_audio(const AppConfig& config, const std::string& audio_p
     return {};
 }
 
+// Drop a leading wake phrase from a transcript so it is not sent to Sam as
+// part of the question. Case-insensitive, punctuation ignored, start of text
+// only. Accepts the configured phrase plus common mishearings of its first
+// word ("hey sam", "hey, sam", "hi sam", "a sam", "hay sam"). Returns an empty
+// string if nothing is left.
+std::string strip_wake_prefix(const std::string& text, const std::string& phrase) {
+    auto norm_words = [](const std::string& s) {
+        std::vector<std::string> out;
+        std::istringstream in(s);
+        std::string w;
+        while (in >> w) {
+            std::string n;
+            for (unsigned char c : w) if (std::isalnum(c)) n += char(std::tolower(c));
+            if (!n.empty()) out.push_back(n);
+        }
+        return out;
+    };
+    const std::vector<std::string> configured = norm_words(phrase);
+    if (configured.empty()) return text;
+    std::vector<std::vector<std::string>> variants = {configured};
+    if (configured.size() == 2) {
+        for (const char* first : {"hey", "hi", "a", "hay", "hei", "heh"}) {
+            if (configured[0] != first) variants.push_back({first, configured[1]});
+        }
+    }
+    // Words at the start of the text, with the offset just after each one.
+    std::vector<std::pair<std::string, size_t>> words;
+    size_t i = 0;
+    while (words.size() < 3 && i < text.size()) {
+        while (i < text.size() && !std::isalnum((unsigned char)text[i])) ++i;
+        std::string word;
+        while (i < text.size() && (std::isalnum((unsigned char)text[i]) || text[i] == '\'')) {
+            if (std::isalnum((unsigned char)text[i])) word += char(std::tolower((unsigned char)text[i]));
+            ++i;
+        }
+        if (word.empty()) break;
+        words.push_back({word, i});
+    }
+    for (const auto& v : variants) {
+        if (words.size() < v.size()) continue;
+        bool ok = true;
+        for (size_t k = 0; k < v.size() && ok; ++k) ok = (words[k].first == v[k]);
+        if (!ok) continue;
+        size_t j = words[v.size() - 1].second;
+        while (j < text.size() && (std::ispunct((unsigned char)text[j]) || std::isspace((unsigned char)text[j]))) ++j;
+        if (j >= text.size()) return std::string();
+        std::string rest = text.substr(j);
+        rest[0] = char(std::toupper((unsigned char)rest[0]));
+        return rest;
+    }
+    return text;
+}
+
+// Rewrite a 16 kHz mono S16 WAV with the wake pre-roll in front of it.
+void prepend_preroll(const std::string& path, const std::vector<int16_t>& preroll) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return;
+    std::vector<char> raw((std::istreambuf_iterator<char>(in)), {});
+    in.close();
+    size_t pos = 12, data_off = 0;
+    while (pos + 8 <= raw.size()) {
+        const uint32_t len = uint32_t((unsigned char)raw[pos + 4]) | (uint32_t((unsigned char)raw[pos + 5]) << 8) |
+                             (uint32_t((unsigned char)raw[pos + 6]) << 16) | (uint32_t((unsigned char)raw[pos + 7]) << 24);
+        if (std::memcmp(&raw[pos], "data", 4) == 0) { data_off = pos + 8; break; }
+        pos += 8 + len + (len & 1);
+    }
+    if (data_off == 0 || data_off > raw.size()) return;
+    const uint32_t pre_bytes = uint32_t(preroll.size() * sizeof(int16_t));
+    const uint32_t data_bytes = uint32_t(raw.size() - data_off) + pre_bytes;
+    auto le32 = [](std::ofstream& o, uint32_t v) { char b[4] = {char(v), char(v >> 8), char(v >> 16), char(v >> 24)}; o.write(b, 4); };
+    auto le16 = [](std::ofstream& o, uint16_t v) { char b[2] = {char(v), char(v >> 8)}; o.write(b, 2); };
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write("RIFF", 4); le32(out, 36 + data_bytes); out.write("WAVE", 4);
+    out.write("fmt ", 4); le32(out, 16); le16(out, 1); le16(out, 1); le32(out, 16000); le32(out, 32000); le16(out, 2); le16(out, 16);
+    out.write("data", 4); le32(out, data_bytes);
+    out.write(reinterpret_cast<const char*>(preroll.data()), pre_bytes);
+    out.write(raw.data() + data_off, long(raw.size() - data_off));
+}
+
 bool start_recording_locked(AppConfig& config, std::string& status) {
     const bool bluetooth_mic = !config.mic_record_device.empty() &&
                                config.mic_record_device.rfind("bluealsa:", 0) == 0;
@@ -342,6 +428,7 @@ bool start_recording_locked(AppConfig& config, std::string& status) {
         status = "[Info] Microphone is still transcribing the previous clip.";
         return false;
     }
+    wakeReleaseMic();  // wake mode holds the mic while armed; free it first
     if (bluetooth_mic && !wait_for_bluealsa_pcm(config.mic_record_device, true)) {
         diag_log_bluealsa_capture_state(config.mic_record_device);
         status = "[Mic] Bluetooth headset transport is not available. Reconnect or power-cycle the headset/dongle, then make sure headset/SCO mode is active.";
@@ -407,6 +494,10 @@ bool start_recording_locked(AppConfig& config, std::string& status) {
     g_mic_service.recording = true;
     g_mic_service.recorder_pid = pid;
     g_mic_service.audio_path = tmpl;
+    g_mic_service.preroll.swap(g_mic_service.pending_preroll);
+    g_mic_service.pending_preroll.clear();
+    g_mic_service.wake_recording = g_mic_service.pending_wake;
+    g_mic_service.pending_wake = false;
     status = "[Mic] Recording started.";
     return true;
 }
@@ -437,19 +528,36 @@ bool stop_recording_locked(AppConfig& config, std::string& status) {
         waitpid(pid, &child_status, 0);
     }
 
+    if (!g_mic_service.preroll.empty()) {
+        if (config.mic_sample_rate == 16000 && config.mic_channels == 1) prepend_preroll(audio_path, g_mic_service.preroll);
+        g_mic_service.preroll.clear();
+    }
+
     status = "[Mic] Recording stopped. Transcribing...";
     auto callback = g_mic_service.callback;
     AppConfig* cfg_ptr = g_mic_service.config;
     const CommandSource output_source = getCurrentCommandSource();
+    const bool from_wake = g_mic_service.wake_recording;
+    g_mic_service.wake_recording = false;
 
-    std::thread([audio_path, callback, cfg_ptr, output_source]() {
+    std::thread([audio_path, callback, cfg_ptr, output_source, from_wake]() {
         setCurrentCommandSource(output_source);
         std::string transcript;
         std::string error;
         if (cfg_ptr) transcript = transcribe_audio(*cfg_ptr, audio_path, error);
+        bool only_wake_phrase = false;
+        if (from_wake && cfg_ptr && !transcript.empty()) {
+            const std::string stripped = strip_wake_prefix(transcript, cfg_ptr->wake_phrase);
+            if (stripped != transcript) std::fprintf(stderr, "[Wake] removed wake phrase from transcript\n");
+            only_wake_phrase = stripped.empty();
+            transcript = stripped;
+        }
         std::filesystem::remove(audio_path);
 
-        if (!transcript.empty() && callback) callback(transcript);
+        if (only_wake_phrase) {
+            std::fprintf(stderr, "[Wake] transcript was only the wake phrase; nothing sent\n");
+            route_output("[Wake] Only heard \"Hey Sam\". Nothing sent.", true);
+        } else if (!transcript.empty() && callback) callback(transcript);
         else route_output(std::string("[Mic] ") + (error.empty() ? "Transcription failed." : error), true);
 
         std::lock_guard<std::mutex> lock(g_mic_service.mutex);
@@ -725,6 +833,7 @@ void stopMicHotkeyService() {
 bool toggleMicRecording(AppConfig& config, std::string& status) {
     std::lock_guard<std::mutex> lock(g_mic_service.mutex);
     g_mic_service.config = &config;
+    if (!g_mic_service.recording) { g_mic_service.pending_preroll.clear(); g_mic_service.pending_wake = false; }
     return g_mic_service.recording ? stop_recording_locked(config, status)
                                    : start_recording_locked(config, status);
 }
@@ -759,6 +868,28 @@ std::string micServiceStatus(const AppConfig& config) {
 bool micRecordingActive() {
     std::lock_guard<std::mutex> lock(g_mic_service.mutex);
     return g_mic_service.recording;
+}
+
+bool startMicRecordingWithPreroll(AppConfig& config, const std::vector<int16_t>& preroll, std::string& status) {
+    std::lock_guard<std::mutex> lock(g_mic_service.mutex);
+    g_mic_service.config = &config;
+    if (g_mic_service.recording) { status = "[Info] Microphone is already recording."; return true; }
+    g_mic_service.pending_preroll = preroll;
+    g_mic_service.pending_wake = true;
+    const bool ok = start_recording_locked(config, status);
+    g_mic_service.pending_preroll.clear();
+    g_mic_service.pending_wake = false;
+    return ok;
+}
+
+std::string micRecordingPath() {
+    std::lock_guard<std::mutex> lock(g_mic_service.mutex);
+    return g_mic_service.audio_path;
+}
+
+bool micServiceBusy() {
+    std::lock_guard<std::mutex> lock(g_mic_service.mutex);
+    return g_mic_service.recording || g_mic_service.transcribing;
 }
 
 std::vector<BluetoothDeviceInfo> scanBluetoothDevices(const AppConfig& config, std::string& error) {

@@ -60,6 +60,18 @@ struct AppConfig {
     std::string hid_input_name;
     int hid_button_code = -1;
     int hid_debounce_ms = 500;
+
+    // Wake word (armed while the Big Red Button lid is shut)
+    bool wake_enabled = true;
+    std::string wake_backend = "vosk";
+    std::string wake_phrase = "hey sam";
+    int wake_silence_ms = 1500;
+    int wake_max_record_s = 20;
+    double wake_min_confidence = 0.85;
+    std::string wake_model_path = "/usr/share/aimaster/vosk-model";
+    std::string wake_library_path = "/usr/lib/aimaster/libvosk.so";
+    bool wake_beep = true;
+    std::string wake_beep_path = "/usr/share/aimaster/wake-beep.wav";
     int bluetooth_scan_seconds = 8;
 
     // RAG retrieval defaults (used by ASK/INT when RAG is active)

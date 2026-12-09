@@ -8,6 +8,14 @@
 #include <map>
 #include <sstream>
 
+// Local-origin marker for the sam-tools trading gate (Jon, 5 Dec 2026).
+// Set only by sendMessageToOllama (ollama_client.cpp) for console, serial, mic and
+// wake-word turns. The incoming API threads never set it, and it is never read from
+// config.txt: any configured extra_header with this name is dropped.
+static thread_local bool tl_aimaster_local_origin = false;
+void setAimasterLocalOrigin(bool on) { tl_aimaster_local_origin = on; }
+bool aimasterLocalOrigin() { return tl_aimaster_local_origin; }
+
 namespace {
 
 std::string trim_copy(std::string s) {
@@ -217,8 +225,10 @@ void add_standard_headers(const AppConfig& config, struct curl_slist*& headers) 
         headers = curl_slist_append(headers, (std::string("OpenAI-Project: ") + config.project).c_str());
     }
     for (const auto& item : config.extra_headers) {
+        if (to_lower_copy(trim_copy(item.first)) == "x-aimaster-origin") continue;
         headers = curl_slist_append(headers, (item.first + ": " + item.second).c_str());
     }
+    if (tl_aimaster_local_origin) headers = curl_slist_append(headers, "X-AImaster-Origin: local");
 }
 
 std::string summarize_payload(const Json::Value& payload) {
