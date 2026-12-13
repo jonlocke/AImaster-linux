@@ -62,3 +62,6 @@ rag/6502DevelopmentPackage.pdf
 
 # Editor/agent backup copies
 *.bak-*
+
+# Build output: Tess/Helena relay parser test binary
+/tess_relay_parse_test
