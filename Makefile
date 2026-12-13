@@ -62,3 +62,8 @@ test: $(TEST_TARGET)
 	./$(TEST_TARGET)
 
 -include $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)
+
+# Parser test for the Tess/Helena relay (mention-anywhere routing). Run: make tess_relay_parse_test && ./tess_relay_parse_test
+RELAY_TEST = tess_relay_parse_test
+$(RELAY_TEST): src/tess_relay.o tests/tess_relay_parse_test.o
+	$(CXX) $(CXXFLAGS) -o $@ src/tess_relay.o tests/tess_relay_parse_test.o -ljsoncpp -lcurl

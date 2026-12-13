@@ -4,6 +4,7 @@
 #include <json/json.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cctype>
 #include <chrono>
 #include <fstream>
@@ -17,6 +18,11 @@
 namespace {
 
 const char* kConfPath = "/etc/aimaster/tess_chat.conf";
+// Test hook: TESS_RELAY_CONF points the relay at another config file (used by tests/tess_relay_parse_test.cpp).
+const char* conf_path() {
+    const char* e = std::getenv("TESS_RELAY_CONF");
+    return (e && *e) ? e : kConfPath;
+}
 const char* kSignOffTess = "Lovely chatting, Tess, take care, bye for now.";
 const char* kSignOffHelena = "Lovely chatting, Helena, take care, bye for now.";
 
@@ -48,7 +54,7 @@ std::string trim(std::string s) {
 
 Settings load_settings() {
     Settings s;
-    std::ifstream f(kConfPath);
+    std::ifstream f(conf_path());
     if (!f) return s;
     std::string line;
     while (std::getline(f, line)) {
@@ -363,6 +369,33 @@ bool tessRelayParse(const std::string& line, TessRelayPlan& plan) {
         plan.fresh = (r.kind == 1);
         plan.text = capitalise(rest);
         return true;
+    }
+
+    // Mention anywhere (Jon, 13 Dec 2026): "How is tess doing" should reach Tess, not be answered by Sam.
+    // If exactly one of Tess / Helena is named anywhere in the message, relay the whole message to her.
+    // Two different names, or none, stays with Sam. Questions ABOUT Sam's own work are not special-cased.
+    {
+        std::string found;
+        int distinct = 0;
+        for (size_t k = 0; k < w.n.size(); ++k) {
+            std::string n = w.n[k];
+            if (n.size() > 2 && n.compare(n.size() - 2, 2, "'s") == 0) n.resize(n.size() - 2);
+            std::string t;
+            if (n == "tess") t = "tess";
+            else if (n == "helena" || n == "liz") t = "helena";
+            if (t.empty()) continue;
+            if (found.empty()) { found = t; distinct = 1; }
+            else if (found != t) { distinct = 2; break; }
+        }
+        if (distinct == 1) {
+            plan.kind = TessRelayPlan::SEND;
+            plan.fresh = false;
+            plan.target = found;
+            std::string text = rest_from(w, i);
+            if (text.empty()) text = rest_from(w, 0);
+            plan.text = text;
+            return true;
+        }
     }
     return false;
 }
