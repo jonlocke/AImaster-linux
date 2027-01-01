@@ -16,6 +16,7 @@
 
 #include <curl/curl.h>
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -632,11 +633,112 @@ static std::mutex g_chatHistoryMutex;
 // "tell her ...", "say goodbye to Tess/Helena". "ask her" goes to whoever Sam
 // last spoke to. Sends to the incoming chat API (src/tess_relay.cpp) and
 // prints + speaks the reply. Never reachable from the incoming API threads.
+
+// Compose the relayed message with Jon's recent conversation before sending it.
+// The relay itself (src/tess_relay.cpp) still decides routing and sends the message.
+static std::string relayClip(const std::string& text, size_t limit) {
+    size_t pos = text.rfind("Answer:");
+    std::string s = pos == std::string::npos ? text : text.substr(pos + 7);
+    if (s.size() <= limit) return s;
+    size_t n = limit;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+    return s.substr(0, n);
+}
+
+static size_t relayWrite(void* p, size_t sz, size_t nm, void* ud) {
+    std::string* out = static_cast<std::string*>(ud);
+    size_t n = sz * nm;
+    out->append(static_cast<char*>(p), n);
+    return n;
+}
+
+static void rewriteTessRelay(const std::string& line, AppConfig& config, TessRelayPlan& plan) {
+    if (plan.kind != TessRelayPlan::SEND) return;
+    if (effectiveProviderType(config) != "openai_compatible") return;
+    // Bare greetings and opening a chat already have a complete message.
+    if (plan.text.rfind("Hello ", 0) == 0 &&
+        (plan.text.find(", it's Sam.") != std::string::npos)) {
+        std::string l = line;
+        std::transform(l.begin(), l.end(), l.begin(), [](unsigned char c) { return std::tolower(c); });
+        if (l.find("say hello") != std::string::npos || l.find("say hi") != std::string::npos) return;
+    }
+
+    Json::Value body(Json::objectValue);
+    body["target"] = plan.target;
+    body["message"] = line;
+    body["history"] = Json::Value(Json::arrayValue);
+    std::vector<Json::Value> recent;
+    {
+        std::lock_guard<std::mutex> lock(g_chatHistoryMutex);
+        for (auto it = g_chatHistory.rbegin(); it != g_chatHistory.rend() && recent.size() < 6; ++it) {
+            if (!it->isObject() || !(*it)["role"].isString() || !(*it)["content"].isString()) continue;
+            const std::string role = (*it)["role"].asString();
+            if (role != "user" && role != "assistant") continue;
+            Json::Value m(Json::objectValue);
+            m["role"] = role;
+            m["content"] = relayClip((*it)["content"].asString(), 700);
+            recent.push_back(m);
+        }
+    }
+    for (auto it = recent.rbegin(); it != recent.rend(); ++it) body["history"].append(*it);
+
+    std::string base = effectiveApiBase(config);
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    if (base.size() >= 3 && base.compare(base.size() - 3, 3, "/v1") == 0) base.resize(base.size() - 3);
+    const std::string url = base + "/v1/relay/rewrite";
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    const std::string payload = Json::writeString(writer, body);
+
+    std::string response;
+    long status = 0;
+    CURL* c = curl_easy_init();
+    if (c) {
+        struct curl_slist* h = nullptr;
+        h = curl_slist_append(h, "Content-Type: application/json");
+        if (!config.api_key.empty()) h = curl_slist_append(h, ("Authorization: Bearer " + config.api_key).c_str());
+        curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, payload.c_str());
+        curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, static_cast<long>(payload.size()));
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, relayWrite);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &response);
+        curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
+        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
+        curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+        const CURLcode rc = curl_easy_perform(c);
+        if (rc == CURLE_OK) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+        curl_easy_cleanup(c);
+        curl_slist_free_all(h);
+    }
+    Json::Value reply;
+    Json::CharReaderBuilder reader;
+    std::string errors;
+    std::istringstream in(response);
+    if (status == 200 && Json::parseFromStream(reader, in, &reply, &errors) && reply.isObject() &&
+        reply["question"].isString() && !reply["question"].asString().empty()) {
+        plan.text = reply["question"].asString();
+        std::cerr << "[TessRelay] sent question to " << plan.target << ": " << plan.text << std::endl;
+    } else {
+        // If rewriting is unavailable, give the recipient the recent context as well.
+        std::cerr << "[TessRelay] rewrite failed HTTP " << status << "; sending with recent context" << std::endl;
+        if (!recent.empty()) {
+            std::string context;
+            for (auto it = recent.rbegin(); it != recent.rend(); ++it) {
+                context += ((*it)["role"].asString() == "user" ? " Jon: " : " Sam: ") + relayClip((*it)["content"].asString(), 300);
+            }
+            plan.text += std::string(1, char(10)) + "Recent conversation for context:" + context;
+        }
+        std::cerr << "[TessRelay] sent question to " << plan.target << ": " << plan.text << std::endl;
+    }
+}
+
 static bool tryTessRelay(const std::string& line, AppConfig& config) {
     if (tl_remote_origin) return false;
     TessRelayPlan plan;
     if (!tessRelayParse(line, plan)) return false;
     const std::string who = (plan.target == "helena") ? "Helena" : "Tess";
+    rewriteTessRelay(line, config, plan);
 
     auto speak = [&](const std::string& prefix, const std::string& body, const std::string& voice) {
         if (!config.tts_enabled || body.empty()) return;
@@ -687,7 +789,7 @@ static bool tryTessRelay(const std::string& line, AppConfig& config) {
         ensure_session_prompt(g_chatHistory, config);
         g_chatHistory.push_back(make_message("user", res.ended
             ? std::string("Jon asked you to say goodbye to ") + res_who + "."
-            : "Jon asked you to pass this to " + res_who + ": " + res.sent));
+            : "Jon said: " + line + " | Sent to " + res_who + ": " + res.sent));
         g_chatHistory.push_back(make_message("assistant", (res.ended
             ? "I said goodbye to " + res_who + ". She replied: "
             : res_who + " replied: ") + res.reply));
