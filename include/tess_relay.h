@@ -25,6 +25,9 @@ struct TessRelayPlan {
     enum Kind { NONE, SEND, END } kind = NONE;
     bool fresh = false;      // start a new conversation (drop any active one first)
     std::string target = "tess";  // "tess" or "helena"
+    // The question must be self-contained: resolve pronouns and context from the
+    // conversation, name the subject, and state what Jon wants to know.
+    // tryTessRelay() rewrites the parsed text through /v1/relay/rewrite before sending.
     std::string text;        // message to send (SEND) - sign-off text for END
 };
 
