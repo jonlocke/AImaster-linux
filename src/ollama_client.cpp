@@ -655,13 +655,8 @@ static size_t relayWrite(void* p, size_t sz, size_t nm, void* ud) {
 static void rewriteTessRelay(const std::string& line, AppConfig& config, TessRelayPlan& plan) {
     if (plan.kind != TessRelayPlan::SEND) return;
     if (effectiveProviderType(config) != "openai_compatible") return;
-    // Bare greetings and opening a chat already have a complete message.
-    if (plan.text.rfind("Hello ", 0) == 0 &&
-        (plan.text.find(", it's Sam.") != std::string::npos)) {
-        std::string l = line;
-        std::transform(l.begin(), l.end(), l.begin(), [](unsigned char c) { return std::tolower(c); });
-        if (l.find("say hello") != std::string::npos || l.find("say hi") != std::string::npos) return;
-    }
+    // Only a bare greeting skips rewriting; an appended message may need context.
+    if (plan.text == "Hello Tess, it's Sam." || plan.text == "Hello Helena, it's Sam.") return;
 
     Json::Value body(Json::objectValue);
     body["target"] = plan.target;
